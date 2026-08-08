@@ -15,9 +15,9 @@ from mangum import Mangum
 
 from .admin_api import router as admin_router
 from .claim_api import router as claim_router, public_router as claim_public_router
-from .agent_api import router as agent_router
+from .agent_api import router as agent_router, run_analysis_and_cache
 
-app = FastAPI(title="claim-flow")
+app = FastAPI(title="claim-flow-agentcore")
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,4 +50,17 @@ async def me(request: Request):
         "authorizer": authorizer,
     }
 
-handler = Mangum(app, lifespan="off")
+_mangum_handler = Mangum(app, lifespan="off")
+
+
+def handler(event, context):
+    # Self-invoked asynchronously (InvocationType="Event") by agent_api.py's
+    # POST /agent/analyze route to run the slow multi-agent analysis outside
+    # the request/response cycle — API Gateway hard-caps integration timeout
+    # at 29s (edge-optimized REST APIs can't raise it at all), well short of
+    # what a multi-turn agent analysis can take. This event shape never comes
+    # from API Gateway, so it's safe to branch on before handing off to Mangum.
+    if isinstance(event, dict) and event.get("_internal_action") == "analyze_claim":
+        run_analysis_and_cache(event["claim_id"], event["actor_id"])
+        return {}
+    return _mangum_handler(event, context)

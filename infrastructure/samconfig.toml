@@ -2,14 +2,14 @@
 version = 0.1
 
 [qa.deploy.parameters]
-stack_name = "claim-flow-qa"
+stack_name = "claim-flow-agentcore-qa"
 resolve_s3 = true
-capabilities = "CAPABILITY_IAM"
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
 confirm_changeset = true
 fail_on_empty_changeset = false
 parameter_overrides = "EnvironmentName=\"qa\""
-s3_prefix = "claim-flow-qa"
-profile = "claim-flow-qa"
+s3_prefix = "claim-flow-agentcore-qa"
+profile = "qa"
 disable_rollback = true
 image_repositories = []
 
@@ -17,14 +17,14 @@ image_repositories = []
 [qa.global.parameters]
 region = "us-east-1"
 [prod.deploy.parameters]
-stack_name = "claim-flow-prod"
+stack_name = "claim-flow-agentcore-prod"
 resolve_s3 = true
-capabilities = "CAPABILITY_IAM"
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
 confirm_changeset = true
 fail_on_empty_changeset = false
 parameter_overrides = "EnvironmentName=\"prod\""
-s3_prefix = "claim-flow-prod"
-profile = "claim-flow-prod"
+s3_prefix = "claim-flow-agentcore-prod"
+profile = "prod"
 disable_rollback = true
 image_repositories = []
 

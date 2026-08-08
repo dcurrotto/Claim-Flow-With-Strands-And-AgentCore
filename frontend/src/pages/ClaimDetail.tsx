@@ -213,12 +213,13 @@ function AgentPanel({ claimId }: { claimId: string }) {
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, padding: '24px 0', color: 'var(--color-text-muted)' }}>
           <Loader size={20} style={{ animation: 'spin 1s linear infinite' }} />
           <span style={{ fontSize: 13 }}>Analyzing claim with Claude…</span>
+          <span style={{ fontSize: 11 }}>The coordinator and its subagents can take up to a minute or two.</span>
         </div>
       )}
 
       {status === 'error' && (
         <p style={{ margin: 0, fontSize: 13, color: '#ef4444' }}>
-          Analysis failed. Check that the backend is running and ANTHROPIC_API_KEY / WEATHER_MCP_URL are configured.
+          Analysis failed. Check that the backend is running and AGENT_RUNTIME_ARN is configured.
         </p>
       )}
 

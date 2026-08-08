@@ -2,6 +2,7 @@ from typing import Any, Dict
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
@@ -34,9 +35,13 @@ _WEATHER_CODE_LABELS: Dict[int, str] = {
 }
 
 mcp = FastMCP(
-    "claim-flow-weather",
+    "claim-flow-agentcore-weather",
     instructions="Verifies weather conditions for a location and date, for cross-referencing P&C storm/weather claims.",
     stateless_http=True,
+    # DNS-rebinding protection defaults on and only accepts Host: localhost/127.0.0.1 —
+    # this server always runs behind API Gateway (real Host header), and being public,
+    # key-less, and claim-data-free is exactly the case that protection doesn't apply to.
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
 
 

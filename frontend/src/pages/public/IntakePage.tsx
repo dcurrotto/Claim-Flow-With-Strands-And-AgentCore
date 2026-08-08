@@ -311,7 +311,7 @@ export default function IntakePage() {
         </div>
 
         <p style={{ textAlign: 'center', marginTop: 20, fontSize: 12, color: '#9ca3af' }}>
-          Claim Flow · Questions? Contact your insurer directly.
+          Claim Flow AgentCore · Questions? Contact your insurer directly.
         </p>
       </div>
     </div>

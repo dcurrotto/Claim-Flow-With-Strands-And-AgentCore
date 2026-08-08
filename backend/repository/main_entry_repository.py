@@ -13,7 +13,7 @@ class EntityType(str, Enum):
 
 
 class MainEntryRepository:
-    def __init__(self, table_name: str = "ClaimFlowMainEntry", region_name: str = "us-east-1"):
+    def __init__(self, table_name: str = "ClaimFlowAgentCoreMainEntry", region_name: str = "us-east-1"):
         dynamodb = boto3.resource("dynamodb", region_name=region_name)
         self.table = dynamodb.Table(table_name)
 

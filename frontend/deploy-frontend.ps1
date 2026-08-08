@@ -31,7 +31,7 @@ if ($confirm -ne "yes") {
     exit 0
 }
 
-$StackName = "claim-flow-$Environment"
+$StackName = "claim-flow-agentcore-$Environment"
 $Region    = "us-east-1"
 
 Write-Host ""
@@ -39,7 +39,7 @@ Write-Host "Fetching stack outputs from $StackName..."
 $outputs = aws cloudformation describe-stacks `
     --stack-name $StackName `
     --region $Region `
-    --profile "claim-flow-$Environment" `
+    --profile $Environment `
     --query "Stacks[0].Outputs" `
     --output json | ConvertFrom-Json
 
@@ -50,6 +50,7 @@ $apiUrl         = ($outputs | Where-Object { $_.OutputKey -eq "ApiUrl" }).Output
 
 if (-not $bucketName -or -not $distributionId -or -not $apiUrl) {
     Write-Error "Could not find required stack outputs. Has the stack been deployed?"
+    exit 1
 }
 
 Write-Host "Bucket:       $bucketName"
@@ -82,7 +83,7 @@ Write-Host "Invalidating CloudFront cache..."
 aws cloudfront create-invalidation `
     --distribution-id $distributionId `
     --paths "/*" `
-    --profile "claim-flow-$Environment" `
+    --profile $Environment `
     --query "Invalidation.Id" `
     --output text
 
