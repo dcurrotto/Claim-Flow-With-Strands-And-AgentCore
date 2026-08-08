@@ -167,10 +167,3 @@ sam deploy --guided --config-env qa
 Before a QA/prod deploy, Bedrock model access for the Claude model must be enabled once per environment (console: Bedrock → Model access, `us-east-1`) — see [`CLAUDE.md`](CLAUDE.md) for the full first-time AWS setup checklist.
 
 Full command reference, environment variables, and architecture conventions are in [`CLAUDE.md`](CLAUDE.md).
-
-## Roadmap
-
-- **Streaming progress instead of polling** — the frontend currently polls `GET /agent/analyze/{claim_id}` every few seconds while the Runtime invocation (routed around API Gateway's 29s integration timeout via an async Lambda self-invoke) is in flight. A WebSocket or Server-Sent Events channel would let the UI show live per-agent progress instead of a single spinner.
-- **Long-term Memory** — AgentCore Memory is wired up for short-term, per-claim session events only. Extracting durable strategies (e.g. an adjuster's recurring judgment calls, fraud patterns across claims) would let the coordinator reason with cross-claim context, not just the current one.
-- **More MCP servers** — the weather MCP server proves the pattern; policy documents, catastrophe/CAT event feeds, or claims-history systems are natural next candidates for additional subagents to call over Gateway.
-- **Multiple Runtimes** — the coordinator and both subagents currently share one AgentCore Runtime ("agents as tools", in-process). Splitting high-traffic or independently-scaled subagents into their own Runtimes would be the natural next step at higher scale.
