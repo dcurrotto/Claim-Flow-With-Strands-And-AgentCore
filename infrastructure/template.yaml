@@ -1,0 +1,486 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Minimal FastAPI + Mangum + API Gateway + Cognito starter
+
+Parameters:
+  SystemName:
+    Type: String
+    Default: claim-flow-agentcore
+  EnvironmentName:
+    Type: String
+    Default: qa
+    AllowedValues:
+      - qa
+      - prod
+  AgentImageTag:
+    Type: String
+    Default: latest
+    Description: Tag of the backend/agentcore_agent image pushed to AgentRuntimeRepository by deploy-backend.ps1.
+  BedrockModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-4-5-20250929-v1:0
+    Description: Bedrock model ID for the AI Claims Analyst. Verify this against an enabled model in Bedrock -> Model access before first deploy.
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 30
+    MemorySize: 512
+
+Resources:
+  PostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${SystemName}-post-confirmation-${EnvironmentName}
+      CodeUri: ../backend
+      Handler: post_confirmation.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: cognito-idp:AdminAddUserToGroup
+              Resource: '*'
+
+  PostConfirmationPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt PostConfirmationFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${SystemName}-${EnvironmentName}
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      LambdaConfig:
+        PostConfirmation: !GetAtt PostConfirmationFunction.Arn
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub ${SystemName}-${EnvironmentName}
+      UserPoolId: !Ref UserPool
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: UserPoolDomain
+    Properties:
+      ClientName: !Sub ${SystemName}-client-${EnvironmentName}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs:
+        - http://localhost:3000
+        - http://localhost:5173
+      LogoutURLs:
+        - http://localhost:3000
+        - http://localhost:5173
+
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Admins
+      UserPoolId: !Ref UserPool
+
+  UsersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Users
+      UserPoolId: !Ref UserPool
+
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub ${SystemName}-${EnvironmentName}
+      StageName: !Ref EnvironmentName
+      OpenApiVersion: '3.0.1'
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${SystemName}-${EnvironmentName}
+      CodeUri: ../backend
+      Handler: api.app.handler
+      # Overrides the 30s Globals default: this function also serves as its
+      # own async worker (see app.py's handler) for AI claim analysis, which
+      # routinely runs past API Gateway's 29s hard integration timeout.
+      # Synchronous API requests still return in well under this.
+      Timeout: 120
+      Environment:
+        Variables:
+          COGNITO_USER_POOL_ID: !Ref UserPool
+          AGENT_RUNTIME_ARN: !GetAtt AgentRuntime.AgentRuntimeArn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: ClaimFlowAgentCoreMainEntry
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:ListUsers
+                - cognito-idp:ListUsersInGroup
+              Resource: !GetAtt UserPool.Arn
+        - Statement:
+            - Effect: Allow
+              Action: bedrock-agentcore:InvokeAgentRuntime
+              # Observed IAM checking this action against both the bare
+              # Runtime ARN and its runtime-endpoint sub-resource
+              # (.../runtime-endpoint/DEFAULT) depending on the call —
+              # `${Arn}/*` alone doesn't match the bare ARN (no trailing
+              # slash), so both forms are listed explicitly.
+              Resource:
+                - !GetAtt AgentRuntime.AgentRuntimeArn
+                - !Sub ${AgentRuntime.AgentRuntimeArn}/*
+        - Statement:
+            # Self-invoke for the async analysis worker path (see app.py).
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${SystemName}-${EnvironmentName}
+      Events:
+        HealthRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        MeRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /me
+            Method: GET
+        ProxyRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /{proxy+}
+            Method: ANY
+        PublicClaimsSubmit:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /public/claims
+            Method: POST
+            Auth:
+              Authorizer: NONE
+
+  # Dedicated API for the weather MCP Lambda, kept separate from the main Api
+  # resource: WeatherGatewayTarget below needs this API's invoke URL at deploy
+  # time, and if both functions shared one Api, that Api's generated body
+  # would embed ApiFunction's ARN while ApiFunction's own properties
+  # referenced the Api back — a circular dependency. Splitting the weather
+  # Lambda onto its own Api breaks that cycle.
+  WeatherMcpApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub ${SystemName}-weather-mcp-${EnvironmentName}
+      StageName: !Ref EnvironmentName
+      OpenApiVersion: '3.0.1'
+
+  # Standalone MCP server the Loss Verification subagent calls over HTTP —
+  # a separate Lambda so the call is a genuine remote MCP integration, not
+  # an in-process function call. No auth: it only serves public weather
+  # data, nothing claim-specific crosses this endpoint.
+  WeatherMcpFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${SystemName}-weather-mcp-${EnvironmentName}
+      CodeUri: ../backend
+      Handler: weather_mcp.app.handler
+      Events:
+        WeatherMcpProxy:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WeatherMcpApi
+            Path: /mcp-weather/{proxy+}
+            Method: ANY
+
+  # ── AI Claims Analyst: Strands agent on a separately-deployed AgentCore
+  # Runtime, reached from ApiFunction via IAM (bedrock-agentcore:InvokeAgentRuntime).
+  # The weather MCP server is fronted by an AgentCore Gateway target instead of
+  # being called directly, so the loss-verification subagent's one external
+  # integration goes through the real Gateway primitive.
+
+  # The ECR repo itself (and its pull policy for bedrock-agentcore.amazonaws.com)
+  # is created imperatively by deploy-backend.ps1, not here — AgentRuntime needs
+  # an image already pushed to the repo before CloudFormation can create it, so
+  # the repo can't be CFN-managed without a bootstrapping cycle (repo needs to
+  # exist -> image gets pushed -> only then can AgentRuntime reference it). ECR
+  # also has no standalone "RepositoryPolicy" resource type to attach to a
+  # repo this stack doesn't own — the policy is set via `aws ecr set-repository-policy`.
+  AgentRuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${SystemName}-agent-runtime-role-${EnvironmentName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: agent-runtime-permissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: '*'
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${SystemName}-agent-${EnvironmentName}
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt ClaimFlowAgentCoreMainEntryTable.Arn
+              - Effect: Allow
+                Action: bedrock-agentcore:*
+                Resource:
+                  - !GetAtt WeatherGateway.GatewayArn
+                  - !Sub ${WeatherGateway.GatewayArn}/*
+                  - !GetAtt ClaimAnalysisMemory.MemoryArn
+                  - !Sub ${ClaimAnalysisMemory.MemoryArn}/*
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+
+  AgentRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Sub ClaimFlowAgentCore_${EnvironmentName}
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${SystemName}-agent-${EnvironmentName}:${AgentImageTag}
+      RoleArn: !GetAtt AgentRuntimeRole.Arn
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      EnvironmentVariables:
+        WEATHER_GATEWAY_URL: !GetAtt WeatherGateway.GatewayUrl
+        MEMORY_ID: !GetAtt ClaimAnalysisMemory.MemoryId
+        CLAIMS_TABLE_NAME: ClaimFlowAgentCoreMainEntry
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+
+  # Fronts the existing WeatherMcpFunction/WeatherMcpApi so the loss-verification
+  # subagent reaches it as a Gateway-managed MCP target instead of calling it
+  # directly. Both sides are same-account IAM (SigV4), matching AWS's own
+  # guidance that API-Gateway-backed MCP servers are a clean fit for
+  # GATEWAY_IAM_ROLE outbound auth.
+  WeatherGatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${SystemName}-weather-gateway-role-${EnvironmentName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: weather-gateway-invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: execute-api:Invoke
+                Resource: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WeatherMcpApi}/*/*/mcp-weather/*
+
+  WeatherGateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    Properties:
+      Name: !Sub ${SystemName}-weather-gateway-${EnvironmentName}
+      RoleArn: !GetAtt WeatherGatewayRole.Arn
+      AuthorizerType: AWS_IAM
+      ProtocolType: MCP
+
+  WeatherGatewayTarget:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    Properties:
+      GatewayIdentifier: !GetAtt WeatherGateway.GatewayIdentifier
+      Name: weather-mcp-server
+      TargetConfiguration:
+        Mcp:
+          McpServer:
+            Endpoint: !Sub https://${WeatherMcpApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}/mcp-weather/mcp
+      CredentialProviderConfigurations:
+        - CredentialProviderType: GATEWAY_IAM_ROLE
+          CredentialProvider:
+            IamCredentialProvider:
+              Service: execute-api
+
+  # Short-term memory only (no MemoryStrategies) — each "Analyze with AI" run
+  # is recorded as an event keyed by claim ID. Long-term/semantic strategies
+  # are a deliberate v2, not part of this pass.
+  ClaimAnalysisMemoryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${SystemName}-memory-role-${EnvironmentName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+
+  ClaimAnalysisMemory:
+    Type: AWS::BedrockAgentCore::Memory
+    Properties:
+      Name: !Sub ClaimFlowAgentCoreMemory_${EnvironmentName}
+      Description: Short-term memory of AI Claims Analyst runs, keyed per claim.
+      EventExpiryDuration: 30
+      MemoryExecutionRoleArn: !GetAtt ClaimAnalysisMemoryRole.Arn
+
+  ClaimFlowAgentCoreMainEntryTable: # DynamoDB single-table mindset.
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: ClaimFlowAgentCoreMainEntry
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${SystemName}-frontend-${EnvironmentName}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${SystemName}-oac-${EnvironmentName}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${FrontendBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          AllowedMethods:
+            - GET
+            - HEAD
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        PriceClass: PriceClass_100
+
+Outputs:
+  CognitoDomain:
+    Value: !Sub ${SystemName}-${EnvironmentName}.auth.${AWS::Region}.amazoncognito.com
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  ApiUrl:
+    Value: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  FrontendDistributionId:
+    Value: !Ref CloudFrontDistribution
+  FrontendUrl:
+    Value: !Sub https://${CloudFrontDistribution.DomainName}
+  AgentRuntimeRepositoryUri:
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${SystemName}-agent-${EnvironmentName}
+  AgentRuntimeArn:
+    Value: !GetAtt AgentRuntime.AgentRuntimeArn
+  WeatherGatewayUrl:
+    Value: !GetAtt WeatherGateway.GatewayUrl
+  ClaimAnalysisMemoryId:
+    Value: !GetAtt ClaimAnalysisMemory.MemoryId
